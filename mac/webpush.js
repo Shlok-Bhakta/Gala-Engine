@@ -20,26 +20,37 @@ async function main() {
     process.stdout.write(JSON.stringify({ publicKey: keys.publicKey }) + "\n");
     return;
   }
-  webpush.setVapidDetails("mailto:gala@localhost", keys.publicKey, keys.privateKey);
+  // Apple rejects localhost VAPID subjects with 403 BadJwtToken.
+  webpush.setVapidDetails("https://github.com/Shlok-Bhakta/Gala-Engine", keys.publicKey, keys.privateKey);
   const listPath = path.join(root, "subscriptions.json");
   const entries = fs.existsSync(listPath) ? JSON.parse(fs.readFileSync(listPath, "utf8")) : [];
   const payload = JSON.stringify(JSON.parse(rawPayload));
   const results = await Promise.allSettled(entries.map(async (entry) => {
     try {
-      await webpush.sendNotification(entry.subscription, payload, { TTL: 3600 });
+      await webpush.sendNotification(entry.subscription, payload, { TTL: 3600, timeout: 10000 });
       return { endpoint: entry.subscription.endpoint, status: "sent" };
     } catch (error) {
+      let reason = "PushServiceError";
+      try { reason = JSON.parse(error.body).reason || reason; } catch {}
       return {
         endpoint: entry.subscription.endpoint,
         status: [404, 410].includes(error.statusCode) ? "expired" : "failed",
-        error: String(error.message),
+        statusCode: error.statusCode || null,
+        reason,
       };
     }
   }));
-  const values = results.map((item) => item.value);
-  process.stdout.write(JSON.stringify({ sent: values.filter((item) => item.status === "sent").length,
+  const values = results.map((item) => item.status === "fulfilled" ? item.value
+    : { status: "failed", reason: "InvalidSubscription" });
+  const report = { sent: values.filter((item) => item.status === "sent").length,
     failed: values.filter((item) => item.status === "failed").length,
-    registered: entries.length, results: values }) + "\n");
+    registered: entries.length, results: values };
+  // Keep rejection reasons without storing subscription URLs or auth secrets in logs.
+  fs.writeFileSync(path.join(root, "webpush-status.json"), JSON.stringify({
+    at: Date.now() / 1000, ...report,
+    results: values.map(({ status, statusCode, reason }) => ({ status, statusCode, reason })),
+  }) + "\n", { mode: 0o600 });
+  process.stdout.write(JSON.stringify(report) + "\n");
 }
 
 main().catch((error) => { process.stderr.write(String(error) + "\n"); process.exitCode = 1; });

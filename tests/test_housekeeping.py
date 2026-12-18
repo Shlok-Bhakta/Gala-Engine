@@ -131,10 +131,171 @@ class ReaperTests(unittest.TestCase):
 
     def test_simctl_failure_is_logged_without_stopping_housekeeping(self):
         with patch.object(gala, "booted_simulators", side_effect=subprocess.TimeoutExpired("simctl", 30)), \
+                patch.object(gala, "checked", side_effect=subprocess.TimeoutExpired("simctl", 30)), \
+                patch.object(gala, "simctl"), \
                 contextlib.redirect_stdout(io.StringIO()) as log:
             gala.housekeeping(self.root, self.queue)
         self.assertIn("Resource cleanup failed", log.getvalue())
+        self.assertIn("Simulator cleanup failed", log.getvalue())
 
+
+class SimulatorTests(unittest.TestCase):
+    """Simulators are disposable: jobs and idle housekeeping leave none behind with state."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.now = 1800000000
+        self.queue = SimpleNamespace(lock=threading.Condition(), current=None, waiting=[])
+        for mock in (patch.object(gala.sys, "platform", "darwin"), patch.object(gala.time, "time", return_value=self.now)):
+            mock.start()
+            self.addCleanup(mock.stop)
+        self.types = SimpleNamespace(stdout=json.dumps({"devicetypes": [
+            {"identifier": "type.iPhone-17-Pro", "name": "iPhone 17 Pro"},
+            {"identifier": "type.iPhone-Duo", "name": "iPhone Duo"}]}))
+
+    def device(self, index, name="iPhone 17 Pro", kind="type.iPhone-17-Pro", state="Shutdown", idle=gala.SIMULATOR_IDLE,
+               runtime="iOS-27-1"):
+        device = {"udid": f"00000000-0000-0000-0000-{index:012d}", "name": name, "deviceTypeIdentifier": kind,
+                  "state": state, "runtime": runtime, "dataPath": str(self.root / str(index) / "data")}
+        if idle is not None:
+            device["lastBootedAt"] = gala.dt.datetime.fromtimestamp(self.now - idle, gala.dt.timezone.utc).isoformat()
+        return device
+
+    def runtime(self, identifier, version, platform=gala.SIMULATOR_PLATFORM, **changes):
+        return {"identifier": identifier, "version": version, "platformIdentifier": platform, "state": "Ready",
+                "deletable": True, "runtimeIdentifier": f"iOS-{version.replace('.', '-')}", **changes}
+
+    def prune(self, devices):
+        with patch.object(gala, "checked", return_value=self.types), \
+                patch.object(gala, "simulator_devices", return_value=devices), \
+                patch.object(gala, "simctl", return_value=SimpleNamespace(returncode=0, stderr="")) as simctl, \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            gala.prune_idle_simulators(self.root, self.queue)
+        return [call.args for call in simctl.call_args_list], log.getvalue()
+
+    def test_idle_custom_devices_are_deleted_and_used_stock_devices_erased_once(self):
+        custom = self.device(1, name="Gala MB Collaboration guest 78603")
+        stock, fresh = self.device(2), self.device(3, name="iPhone Duo", kind="type.iPhone-Duo", idle=None)
+        recent, booted = self.device(4, name="Screenshots", idle=60), self.device(5, name="Screenshots", state="Booted")
+        calls, log = self.prune([custom, stock, fresh, recent, booted])
+        self.assertEqual(calls, [("delete", "unavailable"), ("delete", custom["udid"]), ("erase", stock["udid"])])
+        self.assertIn("deleted custom", log)
+        calls, _ = self.prune([stock, fresh])
+        self.assertEqual(calls, [("delete", "unavailable")])
+
+    def test_never_booted_custom_device_waits_for_idle_window_from_creation(self):
+        device = self.device(1, name="Created by a script", idle=None)
+        plist = Path(device["dataPath"]).parent / "device.plist"
+        plist.parent.mkdir(parents=True)
+        plist.write_text("")
+        os.utime(plist, (self.now - 60, self.now - 60))
+        self.assertEqual(self.prune([device])[0], [("delete", "unavailable")])
+        os.utime(plist, (self.now - gala.SIMULATOR_IDLE, self.now - gala.SIMULATOR_IDLE))
+        self.assertEqual(self.prune([device])[0][-1], ("delete", device["udid"]))
+
+    def test_only_the_newest_ios_runtime_survives(self):
+        runtimes = [self.runtime("old", "26.5"), self.runtime("new", "27.1"), self.runtime("older", "26.4.1"),
+                    self.runtime("watch", "26.5", platform="com.apple.platform.watchsimulator"),
+                    self.runtime("pinned", "26.0", deletable=False)]
+        newest, stale = gala.stale_runtimes(runtimes, [])
+        self.assertEqual(newest["identifier"], "new")
+        self.assertEqual([image["identifier"] for image in stale], ["old", "older", "watch"])
+
+    def test_runtime_with_a_booted_device_is_kept(self):
+        booted = self.device(1, state="Booted", runtime="iOS-26-5")
+        _, stale = gala.stale_runtimes([self.runtime("old", "26.5"), self.runtime("new", "27.1")], [booted])
+        self.assertEqual(stale, [])
+
+    def test_housekeeping_never_touches_runtimes(self):
+        with patch.object(gala, "simulator_runtimes") as runtimes:
+            self.prune([self.device(1)])
+        runtimes.assert_not_called()
+
+    def test_busy_queue_leaves_simulators_alone(self):
+        self.queue.current = "running-job"
+        with patch.object(gala, "prune_simulators") as prune:
+            gala.prune_idle_simulators(self.root, self.queue)
+        prune.assert_not_called()
+
+    def test_job_deletes_only_simulators_it_created(self):
+        before, created = self.device(1), self.device(2, name="Gala MB Collaboration owner 1", state="Booted")
+        with patch.object(gala, "simulator_devices", return_value=[before, created]), \
+                patch.object(gala, "simctl", return_value=SimpleNamespace(returncode=0, stderr="")) as simctl, \
+                contextlib.redirect_stdout(io.StringIO()):
+            gala.discard_simulators({before["udid"]})
+        self.assertEqual([call.args for call in simctl.call_args_list],
+                         [("shutdown", created["udid"]), ("delete", created["udid"])])
+
+    def test_runtime_matches_patch_releases_of_the_sdk(self):
+        self.assertTrue(gala.runtime_matches(self.runtime("a", "27.1.1"), "27.1"))
+        self.assertTrue(gala.runtime_matches(self.runtime("a", "27.1"), "27.1"))
+        self.assertFalse(gala.runtime_matches(self.runtime("a", "27.10"), "27.1"))
+        self.assertFalse(gala.runtime_matches(self.runtime("a", "26.5"), "27.1"))
+
+    def test_macos_label_prefers_newest_release_in_current_major(self):
+        labels = ["macOS Tahoe 26.7.1-25G241", "macOS 27.0.1-26A434", "macOS Tahoe 26.5.2-25F99"]
+        self.assertEqual(gala.macos_label(labels, "26.5.1", "26.6"), "macOS Tahoe 26.7.1-25G241")
+        self.assertEqual(gala.macos_label(labels, "26.5.1", "27.0"), "macOS 27.0.1-26A434")
+        self.assertIsNone(gala.macos_label(labels, "26.5.1", "28.0"))
+
+
+class UpdateTests(unittest.TestCase):
+    """`gala update` runs only on request and stops at steps that need the owner's password."""
+
+    def setUp(self):
+        self.options = SimpleNamespace(host="local", root="/Volumes/BlenderBuild/gala-engine")
+        self.calls = []
+        self.free_kb = 100 * 1024 * 1024
+
+    def remote(self, host, *args, **kwargs):
+        self.calls.append(args)
+        stdout = {"id": "shlok\n", "df": f"Filesystem 1K Used Avail\n/dev/disk3s5 1 1 {self.free_kb}\n",
+                  "softwareupdate": "* Label: macOS Tahoe 26.7.1-25G241\n* Label: macOS 27.0.1-26A434\n"}.get(args[0], "")
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    def update(self, runtimes=(), **status):
+        status = {"macos": "26.7.1", "xcode": "27.1", "store": "27.1", "needs_macos": "26.6", "sdk": "27.1",
+                  "xcode_behind": False, "macos_behind": False, "runtime_current": True, **status}
+        with patch.object(gala, "validate_options"), patch.object(gala, "service_json", return_value={"jobs": []}), \
+                patch.object(gala, "report_toolchain", return_value=status), \
+                patch.object(gala, "remote", side_effect=self.remote), \
+                patch.object(gala, "simulator_runtimes", return_value=list(runtimes)), \
+                patch.object(gala, "simulator_devices", return_value=[]), \
+                contextlib.redirect_stdout(io.StringIO()) as log:
+            gala.client_update(self.options)
+        return log.getvalue()
+
+    def test_busy_queue_blocks_update(self):
+        with patch.object(gala, "validate_options"), \
+                patch.object(gala, "service_json", return_value={"jobs": [{"job": "x"}]}), \
+                patch.object(gala, "report_toolchain") as status, self.assertRaisesRegex(RuntimeError, "queue"):
+            gala.client_update(self.options)
+        status.assert_not_called()
+
+    def test_old_macos_stops_with_owner_command(self):
+        with self.assertRaisesRegex(RuntimeError, r"sudo softwareupdate --install 'macOS Tahoe 26.7.1-25G241' --restart --user shlok"):
+            self.update(macos="26.5.1", xcode="26.5", xcode_behind=True, macos_behind=True)
+        self.assertNotIn(("xcodebuild", "-downloadPlatform", "iOS"), self.calls)
+
+    def test_old_xcode_stops_with_app_store_command(self):
+        with self.assertRaisesRegex(RuntimeError, r"sudo /opt/homebrew/bin/mas upgrade 497799835"):
+            self.update(xcode="26.5", xcode_behind=True)
+
+    def test_current_xcode_downloads_runtime_and_deletes_old_ones(self):
+        runtimes = [SimulatorTests.runtime(None, "old", "26.5"), SimulatorTests.runtime(None, "new", "27.1")]
+        log = self.update(runtimes, runtime_current=False)
+        self.assertIn(("xcodebuild", "-downloadPlatform", "iOS"), self.calls)
+        self.assertIn(("xcrun", "simctl", "runtime", "delete", "old"), self.calls)
+        self.assertNotIn(("xcrun", "simctl", "runtime", "delete", "new"), self.calls)
+        self.assertIn("Up to date: Xcode 27.1, iOS Simulator runtime 27.1", log)
+
+    def test_low_disk_refuses_runtime_download(self):
+        self.free_kb = 10 * 1024 * 1024
+        with self.assertRaisesRegex(RuntimeError, "GB free"):
+            self.update(runtime_current=False)
+        self.assertNotIn(("xcodebuild", "-downloadPlatform", "iOS"), self.calls)
 
 if __name__ == "__main__":
     unittest.main()

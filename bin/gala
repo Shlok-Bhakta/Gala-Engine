@@ -23,6 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +38,12 @@ QUEUE_STALE_SECONDS = 120
 RUNNING_STALE_SECONDS = 300
 PROJECT_TTL_SECONDS = 21 * 24 * 60 * 60
 SIMULATOR_MAX_AGE = 12 * 60 * 60
+# Simulators are disposable. A shut-down device idle this long is deleted (custom) or erased (stock).
+SIMULATOR_IDLE = 60 * 60
+SIMULATOR_PLATFORM = "com.apple.platform.iphonesimulator"
+PLATFORM_NAMES = {"iphonesimulator": "iOS", "watchsimulator": "watchOS", "appletvsimulator": "tvOS", "xrsimulator": "visionOS"}
+RUNTIME_DOWNLOAD_FREE = 30 * 1024 ** 3
+XCODE_APP_STORE_ID = 497799835
 BUILD_HELPERS = {"xcodebuild", "swift-frontend", "XCBBuildService", "SWBBuildService", "SourceKitService"}
 REPORT_LIMITS = {"log": 50, "crash": 20, "screenshot": 20}
 RECIPE_PATH = ":".join((
@@ -240,6 +247,7 @@ def client_doctor(options):
     if metal.returncode:
         fail("Metal compiler missing on the Mac; run there: xcodebuild -downloadComponent MetalToolchain")
     print("Metal compiler: ready")
+    report_toolchain(options.host)
     for label, path, minimum in (("Mac internal disk", "/System/Volumes/Data", 20), ("Gala storage", options.root, 20)):
         usage = remote(options.host, "df", "-k", path, capture_output=True, text=True, timeout=10)
         free = int(usage.stdout.splitlines()[-1].split()[3]) / 1024 / 1024
@@ -255,6 +263,100 @@ def client_doctor(options):
     remote(options.host, "curl", "-fsS", f"http://127.0.0.1:{OTA_PORT}/gala/projects.json",
            capture_output=True, text=True, timeout=10)
     print("Private OTA server: ready")
+
+
+def report_toolchain(host):
+    """Print and return how far the Mac's macOS, Xcode, and simulator runtime trail the current release."""
+    def output(*args):
+        return remote(host, *args, capture_output=True, text=True, timeout=60).stdout.strip()
+    status = {"macos": output("sw_vers", "-productVersion"), "xcode": output("xcodebuild", "-version").split()[1],
+              "store": None, "needs_macos": None}
+    try:
+        url = f"https://itunes.apple.com/lookup?id={XCODE_APP_STORE_ID}"
+        with urllib.request.urlopen(url, timeout=10) as response:
+            store = json.load(response)["results"][0]
+        status["store"], status["needs_macos"] = store["version"], store.get("minimumOsVersion", "0")
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    status["xcode_behind"] = bool(status["store"]) and version_key(status["store"]) > version_key(status["xcode"])
+    status["macos_behind"] = status["xcode_behind"] and version_key(status["macos"]) < version_key(status["needs_macos"])
+    if status["store"] is None:
+        print(f"Xcode: {status['xcode']} (App Store version unknown)")
+    elif not status["xcode_behind"]:
+        print(f"Xcode: {status['xcode']} (current)")
+    else:
+        print(f"Xcode: {status['xcode']}; App Store has {status['store']}, which needs macOS {status['needs_macos']} "
+              f"(Mac runs {status['macos']}). Run `gala update` when ready.")
+    status["sdk"] = output("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version")
+    images = simulator_runtimes(host)
+    status["runtime_current"] = any(runtime_matches(image, status["sdk"]) for image in images)
+    installed = sorted(runtime_label(image) for image in images if image.get("state") == "Ready")
+    print(f"Simulator runtimes: {', '.join(installed) or 'none'}" +
+          ("" if status["runtime_current"] else f" (iOS {status['sdk']} missing; run `gala update`)"))
+    return status
+
+
+def macos_label(labels, current, needed):
+    """Pick a Software Update label that satisfies needed, preferring the newest in the current major version."""
+    def version(label):
+        return version_key(label.rsplit("-", 1)[0])
+    suitable = [label for label in labels if version(label) >= version_key(needed)]
+    same = [label for label in suitable if version(label)[:1] == version_key(current)[:1]]
+    return max(same, key=version) if same else min(suitable, key=version, default=None)
+
+
+def client_update(options):
+    """Bring the Mac to the newest Xcode and iOS Simulator runtime, only when asked.
+
+    Steps that need the owner's admin password stop with the exact command to run; rerun afterwards.
+    """
+    validate_options(options)
+    host = options.host
+    if service_json(host, "GET", "queue")["jobs"]:
+        fail("Gala jobs are running or queued; run `gala update` once `gala queue` is empty")
+    status = report_toolchain(host)
+    owner = remote(host, "id", "-un", capture_output=True, text=True, timeout=10).stdout.strip()
+    if status["macos_behind"]:
+        print("Checking Software Update for macOS releases", flush=True)
+        listing = remote(host, "softwareupdate", "--list", capture_output=True, text=True, timeout=900, check=False)
+        labels = re.findall(r"^\* Label: (macOS .+)$", listing.stdout, re.M)
+        label = macos_label(labels, status["macos"], status["needs_macos"])
+        if label is None:
+            fail(f"Xcode {status['store']} needs macOS {status['needs_macos']}, and Software Update offers no such release yet")
+        others = [other for other in labels if other != label]
+        fail(f"Xcode {status['store']} needs macOS {status['needs_macos']}; the Mac runs {status['macos']}.\n"
+             "Owner step, in a Mac terminal (asks for the admin password; the Mac restarts and logs back in):\n"
+             f"  sudo softwareupdate --install '{label}' --restart --user {owner}\n" +
+             (f"Also offered: {', '.join(others)}\n" if others else "") + "Then run `gala update` again.")
+    if status["xcode_behind"]:
+        if remote(host, "test", "-x", "/opt/homebrew/bin/mas", check=False, timeout=10).returncode:
+            print("Installing mas, the Mac App Store command line tool", flush=True)
+            remote(host, "/opt/homebrew/bin/brew", "install", "mas", timeout=1800)
+        fail(f"Xcode {status['store']} is ready to install from the App Store. App Store installs need root.\n"
+             "Owner step, in a Mac terminal (asks for the admin password):\n"
+             f"  sudo /opt/homebrew/bin/mas upgrade {XCODE_APP_STORE_ID} && sudo xcodebuild -license accept && sudo xcodebuild -runFirstLaunch\n"
+             "Then run `gala update` again.")
+    if not status["runtime_current"]:
+        usage = remote(host, "df", "-k", "/System/Volumes/Data", capture_output=True, text=True, timeout=10)
+        free = int(usage.stdout.splitlines()[-1].split()[3]) * 1024
+        if free < RUNTIME_DOWNLOAD_FREE:
+            fail(f"The iOS {status['sdk']} runtime needs {RUNTIME_DOWNLOAD_FREE // 1024 ** 3} GB free on the Mac disk; "
+                 f"it has {free / 1024 ** 3:.0f} GB")
+        print(f"Downloading the iOS {status['sdk']} Simulator runtime; this takes several minutes", flush=True)
+        remote(host, "xcodebuild", "-downloadPlatform", "iOS", timeout=3 * 60 * 60)
+    metal = remote(host, "xcrun", "-sdk", "iphoneos", "metal", "--version",
+                   check=False, capture_output=True, text=True, timeout=30)
+    if metal.returncode:
+        print("Downloading the Metal toolchain for this Xcode", flush=True)
+        remote(host, "xcodebuild", "-downloadComponent", "MetalToolchain", timeout=60 * 60)
+    newest, stale = stale_runtimes(simulator_runtimes(host), simulator_devices(host))
+    for image in stale:
+        result = remote(host, "xcrun", "simctl", "runtime", "delete", image["identifier"],
+                        check=False, capture_output=True, text=True, timeout=300)
+        print(f"Deleted runtime {runtime_label(image)}" if result.returncode == 0
+              else f"Runtime {runtime_label(image)} delete failed: {result.stderr.strip()}", flush=True)
+    remote(host, "xcrun", "simctl", "delete", "unavailable", check=False, timeout=120)
+    print(f"Up to date: Xcode {status['xcode']}, iOS Simulator runtime {newest.get('version') if newest else 'none'}")
 
 
 def connected_udids():
@@ -653,6 +755,16 @@ def stop_process_group(process):
         pass
 
 
+def job_simulators():
+    """Record existing simulators so the job's own can be deleted afterwards."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        return {device["udid"] for device in simulator_devices()}
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 def run_job(root, entry):
     """Run a queued job's steps back to back in one build slot."""
     project = root / "projects" / entry["project"]
@@ -664,6 +776,7 @@ def run_job(root, entry):
     env = job_env(root, project, run_dir, scratch)
     timings, skipped, code, artifacts = entry["timings"], entry["skipped"], 0, []
     pass_file = project / "test-pass.json"
+    simulators = job_simulators()
     with open(run_dir / "output.log", "w", buffering=1, errors="replace") as output:
         try:
             for step in entry["steps"]:
@@ -712,6 +825,11 @@ def run_job(root, entry):
                         log.write(f"IPA validation failed: {error}\n")
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
+            if simulators is not None:
+                try:
+                    discard_simulators(simulators)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                    output.write(f"Simulator cleanup failed: {error}\n")
     # "kind" keeps older clients and the publish check working.
     manifest = {"job": entry["job"], "kind": entry["steps"][-1], "steps": entry["steps"], "exit_code": code,
                 "artifacts": artifacts, "timings": timings, "skipped": skipped}
@@ -1138,11 +1256,11 @@ def process_snapshot(pid=None):
     return processes
 
 
-def reap_idle_resources(root, queue=None):
-    """Reap old simulators and orphaned helpers while the build queue is idle."""
+def when_idle(queue, action, *args):
+    """Run action only while no job is queued or running and no publish is signing."""
     if sys.platform != "darwin":
         return
-    # Hold the queue lock so a job cannot start between the idle check and shutdown.
+    # Hold the queue lock so a job cannot start between the idle check and the action.
     with queue.lock if queue else contextlib.nullcontext():
         if queue and (queue.current or queue.waiting):
             return
@@ -1150,9 +1268,14 @@ def reap_idle_resources(root, queue=None):
         if not PUBLISH_LOCK.acquire(blocking=False):
             return
         try:
-            reap_resources_locked(root)
+            action(*args)
         finally:
             PUBLISH_LOCK.release()
+
+
+def reap_idle_resources(root, queue=None):
+    """Reap old simulators and orphaned helpers while the build queue is idle."""
+    when_idle(queue, reap_resources_locked, root)
 
 
 def reap_resources_locked(root):
@@ -1220,15 +1343,119 @@ def reap_resources_locked(root):
     write_json_atomic(marker, {"simulators": seen, "helpers": helpers})
 
 
+def simctl(*args, timeout=120):
+    return subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def simctl_json(host, *args):
+    command = ["xcrun", "simctl", *args, "-j"]
+    result = (remote(host, *command, capture_output=True, text=True, timeout=60) if host
+              else checked(command, capture_output=True, text=True, timeout=60))
+    return json.loads(result.stdout)
+
+
+def simulator_devices(host=None):
+    return [{**device, "runtime": runtime} for runtime, devices in simctl_json(host, "list", "devices")["devices"].items()
+            for device in devices]
+
+
+def simulator_runtimes(host=None):
+    return list(simctl_json(host, "runtime", "list").values())
+
+
+def stale_runtimes(images, devices):
+    """Return the newest ready iOS runtime and every other deletable runtime not used by a booted device."""
+    ready = [image for image in images if image.get("state") == "Ready"]
+    ios = [image for image in ready if image.get("platformIdentifier") == SIMULATOR_PLATFORM]
+    if not ios:
+        return None, []
+    newest = max(ios, key=lambda image: version_key(image.get("version", "0")))
+    busy = {device["runtime"] for device in devices if device.get("state") != "Shutdown"}
+    return newest, [image for image in ready if image is not newest and image.get("deletable")
+                    and image.get("runtimeIdentifier") not in busy]
+
+
+def version_key(version):
+    return tuple(int(part) for part in re.findall(r"\d+", version))
+
+
+def runtime_label(image):
+    platform = image.get("platformIdentifier", "").removeprefix("com.apple.platform.")
+    return f"{PLATFORM_NAMES.get(platform, platform)} {image.get('version')}"
+
+
+def runtime_matches(image, sdk):
+    """True for a ready iOS runtime built for this SDK; 27.1 matches runtime 27.1 or 27.1.1."""
+    want = version_key(sdk)
+    return (image.get("platformIdentifier") == SIMULATOR_PLATFORM and image.get("state") == "Ready"
+            and version_key(image.get("version", "0"))[:len(want)] == want)
+
+
+def discard_simulators(before):
+    """Delete simulators a job created; a killed recipe cannot clean up after itself."""
+    for device in simulator_devices():
+        if device["udid"] in before or not re.fullmatch(r"[A-Fa-f0-9-]{36}", device["udid"]):
+            continue
+        simctl("shutdown", device["udid"], timeout=60)
+        result = simctl("delete", device["udid"])
+        print(f"Job cleanup: deleted simulator {device['udid']} ({device['name']})" if result.returncode == 0
+              else f"Job cleanup: simulator {device['udid']} delete failed: {result.stderr.strip()}", flush=True)
+
+
+def prune_simulators(root):
+    """Keep simulators stateless: delete idle custom devices and erase idle stock ones after use."""
+    now = time.time()
+    marker = root / "simulator-state.json"
+    try:
+        erased = json.loads(marker.read_text()).get("erased", {}) if marker.is_file() else {}
+    except (OSError, ValueError):
+        erased = {}
+    simctl("delete", "unavailable")
+    result = checked(["xcrun", "simctl", "list", "devicetypes", "-j"], capture_output=True, text=True, timeout=30)
+    stock = {kind["identifier"]: kind["name"] for kind in json.loads(result.stdout)["devicetypes"]}
+    devices = simulator_devices()
+    for device in devices:
+        udid = device["udid"]
+        if device.get("state") != "Shutdown" or not re.fullmatch(r"[A-Fa-f0-9-]{36}", udid):
+            continue
+        try:
+            used = dt.datetime.fromisoformat(device["lastBootedAt"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError, TypeError):
+            used = None
+        try:
+            touched = used or (Path(device["dataPath"]).parent / "device.plist").stat().st_mtime
+        except (KeyError, OSError):
+            continue
+        if now - touched < SIMULATOR_IDLE:
+            continue
+        if device["name"] != stock.get(device.get("deviceTypeIdentifier")):
+            action, result = "deleted custom", simctl("delete", udid)
+        elif used and used > erased.get(udid, 0):
+            action, result = "erased", simctl("erase", udid)
+            if result.returncode == 0:
+                erased[udid] = now
+        else:
+            continue
+        print(f"Simulators: {action} {udid} ({device['name']})" if result.returncode == 0
+              else f"Simulators: {udid} {action.split()[0]} failed: {result.stderr.strip()}", flush=True)
+    live = {device["udid"] for device in devices}
+    write_json_atomic(marker, {"erased": {udid: when for udid, when in erased.items() if udid in live}})
+
+
 def housekeeping(root, queue=None):
     expire_ota(root)
     collect_stale_projects(root, queue)
     prune_reports(root)
     trim_log(root / "service.log")
-    try:
-        reap_idle_resources(root, queue)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print(f"Resource cleanup failed: {error}", flush=True)
+    for label, cleanup in (("Resource", reap_idle_resources), ("Simulator", prune_idle_simulators)):
+        try:
+            cleanup(root, queue)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f"{label} cleanup failed: {error}", flush=True)
+
+
+def prune_idle_simulators(root, queue=None):
+    when_idle(queue, prune_simulators, root)
 
 
 def expiration_loop(root, queue):
@@ -1722,6 +1949,8 @@ def main():
     add_remote_options(publish)
     publish.add_argument("--name", help="stable delivery name, also usable across clients")
     publish.add_argument("--json", action="store_true")
+    update = sub.add_parser("update", help="update the Mac to the newest Xcode and iOS Simulator runtime")
+    add_remote_options(update)
     queue = sub.add_parser("queue", help="show jobs running or waiting on the Mac")
     add_remote_options(queue)
     reports = sub.add_parser("reports", help="fetch logs, screenshots, and crashes sent by the installed app")
@@ -1770,6 +1999,8 @@ def main():
             client_deploy(options)
         elif options.action == "queue":
             client_queue(options)
+        elif options.action == "update":
+            client_update(options)
         elif options.action == "reports":
             client_reports(options)
         elif options.action in ("publish", "push"):
