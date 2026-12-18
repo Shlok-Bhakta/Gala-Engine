@@ -171,6 +171,18 @@ Each command clears that project's previous runs on both machines. The Mac also 
 
 At startup and every hour, an idle worker shuts down simulators booted for at least 12 hours. It uses simctl's boot timestamp, or records first observation when the timestamp is unavailable. It closes Simulator.app after the last device shuts down. A running or queued Gala job, or signing in progress, prevents this cleanup. The worker also terminates build helpers owned by this user when they are older than 12 hours, orphaned under launchd, sleeping, have no live children, and consumed no CPU between housekeeping checks. Every shutdown and termination goes to `service.log`. Cleanup failures are logged and do not stop the worker.
 
+Simulators are disposable. After each job, the worker shuts down and deletes every simulator the job created, even if the recipe was killed before its own cleanup ran. In the same idle hourly pass, it deletes leftover custom-named devices and erases stock devices that were used since their last erase. Stock devices are the ones named exactly like their device type, such as "iPhone 17 Pro". Both apply only to devices shut down for at least an hour, so a script that shuts a device down between phases keeps it. Housekeeping never installs or deletes simulator runtimes; `gala update` does that on request. Nothing on a simulator survives between runs, so tests must set up their own state.
+
+### Keeping Xcode current
+
+Gala targets the newest Xcode and iOS only, and nothing updates until the owner asks. `gala doctor` reports the installed Xcode, the App Store's current Xcode and the macOS it needs, and the installed simulator runtimes. To update, an agent runs `gala update` (`--host local` on the Mac) with an empty queue. It works through these steps in order and stops at the first one that needs the owner's admin password, printing the exact command:
+
+1. **macOS**, when the new Xcode needs a newer one. It picks the newest Software Update release in the current major version, lists the others, and prints `sudo softwareupdate --install '<label>' --restart --user <owner>`. The Mac logs back in automatically after the restart.
+2. **Xcode**, from the App Store. It installs `mas` with Homebrew if missing and prints `sudo mas upgrade 497799835 && sudo xcodebuild -license accept && sudo xcodebuild -runFirstLaunch`. The App Store replaces Xcode in place, so no old copy remains.
+3. **Agent-only steps.** Once both are current, it downloads the matching iOS Simulator runtime (it needs 30 GB free), downloads the Metal toolchain if it is missing, deletes every other runtime, and removes devices left without a runtime.
+
+After the owner runs a printed command, run `gala update` again. It ends with `Up to date: Xcode <version>, iOS Simulator runtime <version>`. On this macOS, App Store installs and macOS updates both need root, and Apple silicon macOS updates also need the owner's password, so these steps cannot be fully unattended. App Store automatic updates stay off on purpose.
+
 `gala deliver` is the one-command agent path on crabcake. It requires `ios-test.sh`; a missing or failing test prevents signing and notification. On success it prints one `Delivered <app> build <n>: <install URL>` line. Notification results stay on the Mac in `apns-status.json` and `push-status.json`; the client does not report who was notified. `gala build --deliver` does the same. A recipe failure returns a nonzero CLI status and the log path. Agents should read the full log, fix the cause, and retry. A successful test step only proves what that project's test script actually checks. The SwiftTodo example currently checks iOS Swift type correctness and bundle identity; the owner separately confirmed its task UI on a physical phone.
 
 `gala watch` polls tracked and non-ignored untracked source files, waits for edits to settle, then repeats the selected action. It keeps watching after a failed action. It ignores `.gala`, Git metadata, and common generated build directories. Use `--action build` for an unsigned artifact without a phone, or `--action deliver` to publish each successful gated build. `--gate` works with watch's `build` and `run` actions. Stop it with Ctrl-C. Watch is a plain terminal loop, not a multi-pane TUI.
@@ -198,6 +210,8 @@ gala build
 ```
 
 The example produces an unsigned arm64 iPhone/iPad IPA without an Xcode project or simulator.
+
+Web Push identifies the sender with the project's public GitHub URL as its VAPID contact. Apple's push service rejects localhost contacts with `403 BadJwtToken`. The sender keeps the existing VAPID keys and subscriptions when updating this contact. `push-status.json` records send counts; `webpush-status.json` also records rejection status codes and reasons without device subscription URLs or auth secrets. Updating `mac/webpush.js` in the worker's storage root takes effect on the next send and needs no worker restart.
 
 ### Native build notifications
 
