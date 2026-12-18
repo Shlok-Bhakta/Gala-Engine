@@ -1,6 +1,6 @@
 ---
 title: Mac build worker
-description: Install the Gala service on a Mac, keep its state on a bulk volume, and expose the installer to your tailnet.
+description: Install the Gala service on a Mac, keep its state under one root, and expose the installer to your tailnet.
 ---
 
 import { Steps, Aside, FileTree } from '@astrojs/starlight/components';
@@ -13,52 +13,32 @@ The Mac worker runs your recipes, signs deliveries, and serves installs. It is t
 - [Homebrew](https://brew.sh) with `python3`, `node@24` for Web Push, and the Tailscale CLI at `/opt/homebrew/bin/tailscale`.
 - Tailscale signed in on the Mac, with MagicDNS and HTTPS certificates enabled for your tailnet.
 - **Remote Login** turned on in System Settings → General → Sharing, for the user that runs the worker, so clients can reach it over SSH.
-- A volume with room for build caches. Gala keeps all of its state under one root, `/Volumes/BlenderBuild/gala-engine` by default.
+- Room for build caches. Gala keeps all of its state under one root, `/Users/Shared/gala-engine` by default.
 
 ## Install
 
-<Aside type="caution">
-Install from a local session on the Mac. On some Macs, SSH sessions cannot write to external volumes even with Full Disk Access, and fail with `Interrupted system call`. The worker itself always writes locally.
-</Aside>
-
 <Steps>
 
-1. **Copy the service files onto the build volume.**
+1. **Run the installer.** Clone the repository on the Mac and run `mac/install.sh`:
 
     ```sh
-    git clone https://github.com/Shlok-Bhakta/Gala-Engine.git /Volumes/BlenderBuild/gala-engine-tool
-    mkdir -p /Volumes/BlenderBuild/gala-engine
-    cd /Volumes/BlenderBuild/gala-engine-tool
-    cp bin/gala /Volumes/BlenderBuild/gala-engine/service.py
-    cp mac/{dashboard.html,install.html,sw.js,manifest.webmanifest,icon.svg,icon-57.png,icon-512.png,webpush.js,package.json,package-lock.json} \
-       /Volumes/BlenderBuild/gala-engine/
+    git clone https://github.com/Shlok-Bhakta/Gala-Engine.git ~/Gala-Engine
+    ~/Gala-Engine/mac/install.sh
     ```
 
-2. **Install the Web Push dependency.** Build alerts use the `web-push` package. Keep npm’s cache on the volume too:
+    It copies `bin/gala` to `service.py` with the web and push assets, installs the `web-push` package with npm’s cache under the root, writes and starts the `com.gala.engine` LaunchAgent, and adds a tailnet-only Tailscale Serve route for `/gala`. The agent starts at login and restarts if it exits. The installer is safe to rerun: run it again after `git pull` to update the worker.
+
+    **Never use Tailscale Funnel for `/gala`.** It would publish your signed builds to the internet.
+
+2. **Restore secrets, if you have a backup.** On a reinstall, pass the archive made by `mac/export-secrets.sh`:
 
     ```sh
-    cd /Volumes/BlenderBuild/gala-engine
-    npm_config_cache=/Volumes/BlenderBuild/gala-engine/npm-cache npm ci --ignore-scripts --no-audit --no-fund
+    ~/Gala-Engine/mac/install.sh --secrets ~/gala-secrets.tar.gz
     ```
 
-3. **Start the LaunchAgent.**
+    Existing files in the root are never overwritten. See [Back up and restore](#back-up-and-restore).
 
-    ```sh
-    cp /Volumes/BlenderBuild/gala-engine-tool/mac/com.gala.engine.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gala.engine.plist
-    ```
-
-    The agent starts at login and restarts if it exits. Its console output goes to `/dev/null`, because launchd cannot always open log files on external volumes. Each build writes its own log.
-
-4. **Expose the installer to your tailnet.**
-
-    ```sh
-    tailscale serve --bg --https=443 --set-path=/gala http://127.0.0.1:18732
-    ```
-
-    Open `https://<mac-tailnet-name>/gala/` from another device on your tailnet to check it. **Never use Tailscale Funnel for `/gala`.** It would publish your signed builds to the internet.
-
-5. **Verify from a client.**
+3. **Verify from a client.**
 
     ```sh
     gala doctor
@@ -67,26 +47,38 @@ Install from a local session on the Mac. On some Macs, SSH sessions cannot write
     ```text
     Xcode 26.5
     26.5
-    Mac service: /Volumes/BlenderBuild/gala-engine (rsync ready)
+    Mac service: /Users/Shared/gala-engine (rsync ready)
     Private OTA server: ready
     ```
 
+    Open `https://<mac-tailnet-name>/gala/` from another device on your tailnet to check the installer.
+
 </Steps>
 
-## Using a different volume
+## Back up and restore
 
-Every path follows the storage root. To use another location:
+Gala rebuilds mirrors, caches, IPAs and logs. These files cannot be rebuilt:
 
-1. Replace `/Volumes/BlenderBuild/gala-engine` in the steps above and in the plist’s `ProgramArguments`.
-2. Add `--root /your/path` after `mac-service` in the plist.
-3. Set `GALA_REMOTE_ROOT=/your/path` on every client, or pass `--root`.
+- `apns/` (the APNs certificate and private key) and `apns-subscriptions.json`
+- `vapid.json` and `subscriptions.json` (Web Push keys and subscribed devices)
+- `provisioning/` and `signing/`
+- `build-numbers.json` (build numbers must keep increasing for updates to install)
+
+Save them with `~/Gala-Engine/mac/export-secrets.sh ~/gala-secrets.tar.gz` and keep the archive off the Mac. The code is on GitHub, so a fresh clone plus `install.sh --secrets` brings the worker back.
+
+## Using a different root
+
+Every path follows the storage root. To use another location (absolute, no spaces):
+
+1. Run `mac/install.sh --root /your/path`. The LaunchAgent starts the worker with that root.
+2. Set `GALA_REMOTE_ROOT=/your/path` on every client, or pass `--root`.
 
 Clients refuse to run if their root differs from the service’s, so a typo cannot redirect builds.
 
-## What lives on the volume
+## What lives under the root
 
 <FileTree>
-- /Volumes/BlenderBuild/gala-engine/
+- /Users/Shared/gala-engine/
   - service.py the worker
   - dashboard.html, install.html, sw.js, … web installer
   - build.lock one build at a time

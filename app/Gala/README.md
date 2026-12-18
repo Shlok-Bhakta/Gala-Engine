@@ -34,7 +34,7 @@ GALA_DEFAULT_SERVER=none \
 
 ## Notifications
 
-In Settings, tap **Enable Build Alerts** to allow native notifications. Gala registers with APNs and sends its device token to the Mac over your tailnet. Development profiles use Apple's sandbox; production profiles use production APNs. The token is requested again on each launch and kept only in memory on the device. The Mac stores subscriptions on its external volume and sends an alert after each successful delivery. Tapping an alert opens Gala; choose Install to start installation.
+In Settings, tap **Enable Build Alerts** to allow native notifications. Gala registers with APNs and sends its device token to the Mac over your tailnet. Development profiles use Apple's sandbox; production profiles use production APNs. The token is requested again on each launch and kept only in memory on the device. The Mac stores subscriptions under Gala's root and sends an alert after each successful delivery. Tapping an alert opens Gala; choose Install to start installation.
 
 The app requires a provisioning profile for `com.galaengine.app` with `aps-environment` and a matching signing certificate and private key in the Mac keychain. Delivery fails if only a wildcard profile is available. The Mac sender needs `apns.js`, `apns/apns-cert.pem`, and `apns/apns-key.pem` under the Gala storage root. See the root README for setup. The Home Screen web app continues to support Web Push independently.
 

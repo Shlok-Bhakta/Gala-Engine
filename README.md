@@ -43,22 +43,18 @@ Host macbook
     User <mac-user>
 ```
 
-On the Mac, turn on System Settings → General → Sharing → Remote Login, with access for that user. The Mac worker needs local access to the external volume. This Mac's SSH sessions receive `Interrupted system call` on the USB volume despite Remote Login's full disk access option, so Gala Engine never writes project files there through an SSH shell. Install the worker from a local Mac session:
+On the Mac, turn on System Settings → General → Sharing → Remote Login, with access for that user. Install Homebrew's `python` and `node@24`, then install or update the worker from a clone of this repository:
 
 ```sh
-mkdir -p /Volumes/BlenderBuild/gala-engine
-git clone https://github.com/Shlok-Bhakta/Gala-Engine.git /Volumes/BlenderBuild/gala-engine-tool
-cp /Volumes/BlenderBuild/gala-engine-tool/bin/gala /Volumes/BlenderBuild/gala-engine/service.py
-cp /Volumes/BlenderBuild/gala-engine-tool/mac/{dashboard.html,install.html,sw.js,manifest.webmanifest,icon.svg,icon-57.png,icon-512.png,webpush.js,package.json,package-lock.json} /Volumes/BlenderBuild/gala-engine/
-cp /Volumes/BlenderBuild/gala-engine-tool/mac/apns.js /Volumes/BlenderBuild/gala-engine/
-cd /Volumes/BlenderBuild/gala-engine
-npm_config_cache=/Volumes/BlenderBuild/gala-engine/npm-cache npm ci --ignore-scripts --no-audit --no-fund
-cp /Volumes/BlenderBuild/gala-engine-tool/mac/com.gala.engine.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gala.engine.plist
-tailscale serve --bg --https=443 --set-path=/gala http://127.0.0.1:18732
+git clone https://github.com/Shlok-Bhakta/Gala-Engine.git ~/Gala-Engine
+~/Gala-Engine/mac/install.sh --secrets ~/gala-secrets.tar.gz
 ```
 
-The LaunchAgent starts when that user logs in after a reboot. The plist starts with console output directed to `/dev/null` because launchd cannot open a log file on this USB volume. Once Python has checked volume access, the worker redirects stdout and stderr to `service.log` on the volume. It trims that file at 20 MB; each build also writes its own log there. If `gala doctor` reports a volume access error, grant `/opt/homebrew/bin/python3` access in System Settings → Privacy & Security → Full Disk Access. The worker keeps its script, configuration, source mirrors, build caches, signed current IPAs, and push subscriptions on the USB volume. It binds rsync to `127.0.0.1:18730`, build control to `127.0.0.1:18731`, and the private install server to `127.0.0.1:18732`. Keep the Tailscale Serve route tailnet only. Do not use Funnel for `/gala`.
+The installer keeps all state under `/Users/Shared/gala-engine` (use `--root` for another path without spaces). It copies `bin/gala` to `service.py` with the web and push assets, installs the Web Push package, writes and starts the `com.gala.engine` LaunchAgent, and adds the tailnet-only Tailscale Serve route for `/gala`. Rerun it after `git pull` to update the worker. It is safe to rerun; it never overwrites secrets that are already in the root.
+
+Everything else under the root (mirrors, caches, IPAs, logs) is rebuilt by Gala. The secrets are not: `apns/`, `apns-subscriptions.json`, `vapid.json`, `subscriptions.json`, `provisioning/`, `signing/` and `build-numbers.json`. Save them with `mac/export-secrets.sh`, keep the archive off the Mac, and pass it to `--secrets` when you reinstall. Without them, builds still work, but signing and push notifications need to be set up again and phones subscribed to Web Push must subscribe again.
+
+The LaunchAgent starts when that user logs in after a reboot. Its console output goes to `/dev/null`; the worker writes `service.log` under the root itself and trims it at 20 MB. Each build also writes its own log there. It binds rsync to `127.0.0.1:18730`, build control to `127.0.0.1:18731`, and the private install server to `127.0.0.1:18732`. Keep the Tailscale Serve route tailnet only. Do not use Funnel for `/gala`.
 
 For Mac signing, install a valid development or ad hoc profile that includes both devices and a matching certificate with its private key in the Mac keychain. The current wildcard development profile lists two devices and the matching certificate. This Mac's signing key has the required keychain grant, and a signed SwiftTodo delivery passed the Mac and Linux HTTPS checks. On a fresh setup, if `codesign` waits for authorization, grant Apple signing tools access to this specific development key from an interactive Mac shell, including an SSH shell, without opening the laptop:
 
@@ -82,18 +78,18 @@ You can also add the command to an existing shell without entering a development
 nix shell ~/Projects/Gala-Engine#default
 ```
 
-`gala doctor` checks Xcode, the iPhoneOS SDK, the Metal compiler, free space on the Mac's internal disk and Gala's storage, the build queue, and whether the Mac worker can write to the selected build root. Xcode 26 downloads the Metal compiler separately; if doctor reports it missing, run `xcodebuild -downloadComponent MetalToolchain` on the Mac. The default Mac storage root is `/Volumes/BlenderBuild/gala-engine`. Override it with `GALA_REMOTE_ROOT` if this Mac uses another bulk volume; start the worker with the matching `--root`. Gala Engine creates its own project mirrors under that root; it never syncs into your normal Mac checkout or the Mac's internal disk.
+`gala doctor` checks Xcode, the iPhoneOS SDK, the Metal compiler, free space on the Mac's internal disk and Gala's storage, the build queue, and whether the Mac worker can write to the selected build root. Xcode 26 downloads the Metal compiler separately; if doctor reports it missing, run `xcodebuild -downloadComponent MetalToolchain` on the Mac. The default Mac storage root is `/Users/Shared/gala-engine`. If the worker uses another root, set `GALA_REMOTE_ROOT` on every client to match. Gala Engine creates its own project mirrors under that root; it never syncs into your normal Mac checkout.
 
 ### Run Gala on the Mac itself
 
 The Mac worker can also be the client. When `--host` (default `macbook`) resolves to one of this Mac's own addresses, or when you pass `--host local`, Gala skips SSH and talks to the local worker and rsync daemon directly. Put the command on the Mac's `PATH` and check it:
 
 ```sh
-ln -sfn /Volumes/BlenderBuild/Projects/Gala-Engine/bin/gala ~/.local/bin/gala
+ln -sfn ~/Gala-Engine/bin/gala ~/.local/bin/gala
 gala doctor   # prints "Mac worker: this machine (no SSH)"
 ```
 
-Run it from a local Mac session, not over SSH, so it can read projects on the USB volume. A Mac checkout gets its own mirror, like any other client. The dashboard lists only the newest delivery for each bundle ID, and build numbers keep increasing across mirrors, so a Mac delivery updates an app that was first installed from a Linux delivery.
+A Mac checkout gets its own mirror, like any other client. The dashboard lists only the newest delivery for each bundle ID, and build numbers keep increasing across mirrors, so a Mac delivery updates an app that was first installed from a Linux delivery.
 
 ## Add a project
 
@@ -159,7 +155,7 @@ The Mac remembers the source fingerprint of the last passing `ios-test.sh` for e
 
 The Mac's GPU works without a display or login window. Tests can compile Metal shaders and render offscreen with Metal or Core Graphics, then write PNGs to `$GALA_ARTIFACT_DIR` for an agent to inspect. The testing-glass project's `ios-test.sh` renders every level this way.
 
-Jobs get `TMPDIR` and `CLANG_MODULE_CACHE_PATH` on the external volume, so compiler scratch stays off the Mac's small internal disk. They also get a fixed `PATH` with Homebrew, Node 24, Bun, and `~/.local/bin`, whatever shell started the service. Recipes that call `xcodebuild` must still pass `-derivedDataPath "$GALA_BUILD_DIR/DerivedData"` and `-packageCachePath "$GALA_BUILD_DIR/SwiftPM"`, because Xcode's defaults are on the internal disk. A test that needs a simulator should create its own device and delete it on exit; simulator data also lives on the internal disk.
+Jobs get `TMPDIR` and `CLANG_MODULE_CACHE_PATH` under Gala's root, so cleanup can find compiler scratch. They also get a fixed `PATH` with Homebrew, Node 24, Bun, and `~/.local/bin`, whatever shell started the service. Recipes that call `xcodebuild` must still pass `-derivedDataPath "$GALA_BUILD_DIR/DerivedData"` and `-packageCachePath "$GALA_BUILD_DIR/SwiftPM"`, because Xcode's defaults are outside Gala's root and nothing cleans them up. A test that needs a simulator should create its own device and delete it on exit, so simulators do not pile up.
 
 ### Device reports
 
@@ -198,7 +194,7 @@ gala push /path/to/app.ipa --host local         # local Mac session
 
 Both commands print the private HTTPS install page, return the signed IPA URL in JSON output, and write `.gala/current-publish.json`. The Mac advances `CFBundleVersion` for each delivery, while keeping `CFBundleIdentifier` stable. The current signed IPA replaces the prior one for that project and expires after 48 hours. No IPA is uploaded to Planista or GitHub. The Mac needs a profile that covers the app bundle ID and both devices. A single universal IPA can update both devices when its `UIDeviceFamily` includes iPhone and iPad.
 
-On each iPhone and iPad, connect Tailscale, open `https://<mac-tailnet-name>/gala/` in Safari, use **Add to Home Screen**, open Gala from the Home Screen, and tap **Turn On** (or the bell) to enable build alerts. Gala stores one Web Push subscription per device on the Mac's external drive. When a delivery succeeds, the Mac sends both devices a notification. Tapping it opens the private install page and attempts the `itms-services` handoff. If iOS blocks the automatic handoff, tap **Install** on that page. The Home Screen dashboard can also install directly: each build's **Install** button turns into a transfer ring. Gala shows each app's real icon, extracted from the IPA at publish time. The install page shows the IPA transfer observed by the Mac; iOS does not report its final installation progress or success back to the page. The manifest URL changes with each build and install attempt to avoid a stale cached manifest. After the icon settles, fully close and reopen the app to check its build number. Keep the same bundle ID and signing team to update the existing icon and data. This path needs no MDM or erase, but the current Mac uses a development profile; Apple's documented wireless distribution setup uses Ad Hoc distribution signing, so verify actual update behavior on the device before relying on OTA for data-preserving updates.
+On each iPhone and iPad, connect Tailscale, open `https://<mac-tailnet-name>/gala/` in Safari, use **Add to Home Screen**, open Gala from the Home Screen, and tap **Turn On** (or the bell) to enable build alerts. Gala stores one Web Push subscription per device on the Mac. When a delivery succeeds, the Mac sends both devices a notification. Tapping it opens the private install page and attempts the `itms-services` handoff. If iOS blocks the automatic handoff, tap **Install** on that page. The Home Screen dashboard can also install directly: each build's **Install** button turns into a transfer ring. Gala shows each app's real icon, extracted from the IPA at publish time. The install page shows the IPA transfer observed by the Mac; iOS does not report its final installation progress or success back to the page. The manifest URL changes with each build and install attempt to avoid a stale cached manifest. After the icon settles, fully close and reopen the app to check its build number. Keep the same bundle ID and signing team to update the existing icon and data. This path needs no MDM or erase, but the current Mac uses a development profile; Apple's documented wireless distribution setup uses Ad Hoc distribution signing, so verify actual update behavior on the device before relying on OTA for data-preserving updates.
 
 Gala does not run physical iOS UI automation from crabcake. Maestro's iOS flows require an Apple simulator, which this setup intentionally does not use. A pass on `gala test` and `gala build` therefore cannot claim that the app's actual screen or touch flow was verified. The current device check is a human opening the OTA build or using `gala run` from the ThinkPad and reporting behavior. Device UI automation needs a future physical-device runner with an attached iPhone or iPad.
 
@@ -217,17 +213,17 @@ Web Push identifies the sender with the project's public GitHub URL as its VAPID
 
 The native Gala app can receive build alerts through APNs. Sign it with an explicit `com.galaengine.app` provisioning profile that includes `aps-environment`, registered devices, and a certificate whose private key is in the Mac keychain. A wildcard profile cannot provide native push. The delivery signer rejects profiles without push when an app declares `GalaRequiresPush` in its Info.plist.
 
-Keep the APNs provider certificate and the private key used to create its CSR under the external storage root. Convert Apple's downloaded certificate to PEM:
+Keep the APNs provider certificate and the private key used to create its CSR under the storage root. Convert Apple's downloaded certificate to PEM:
 
 ```sh
-mkdir -p /Volumes/BlenderBuild/gala-engine/apns
-chmod 700 /Volumes/BlenderBuild/gala-engine/apns
-openssl x509 -inform DER -in Gala-APNs.cer -out /Volumes/BlenderBuild/gala-engine/apns/apns-cert.pem
+mkdir -p /Users/Shared/gala-engine/apns
+chmod 700 /Users/Shared/gala-engine/apns
+openssl x509 -inform DER -in Gala-APNs.cer -out /Users/Shared/gala-engine/apns/apns-cert.pem
 # Put the matching CSR private key at apns/apns-key.pem.
-chmod 600 /Volumes/BlenderBuild/gala-engine/apns/*.pem
+chmod 600 /Users/Shared/gala-engine/apns/*.pem
 ```
 
-Install `mac/apns.js` beside the worker's `service.py` and restart the worker after updating it. The sender uses Node's built-in HTTP/2 support and the same Node executable as Web Push. In the native app's Settings, tap **Enable Build Alerts**. The Mac stores tokens in `apns-subscriptions.json` with owner-only permissions and records send counts and failure reasons in `apns-status.json`. It selects sandbox or production APNs from each device's signed provisioning profile and removes rejected device tokens. Native APNs and Web Push run independently; a push failure does not roll back a successful delivery.
+`mac/install.sh` installs `mac/apns.js` beside the worker's `service.py`; rerun it after updating the sender. The sender uses Node's built-in HTTP/2 support and the same Node executable as Web Push. In the native app's Settings, tap **Enable Build Alerts**. The Mac stores tokens in `apns-subscriptions.json` with owner-only permissions and records send counts and failure reasons in `apns-status.json`. It selects sandbox or production APNs from each device's signed provisioning profile and removes rejected device tokens. Native APNs and Web Push run independently; a push failure does not roll back a successful delivery.
 
 The 48-hour delivery lifetime also controls the native app's list. Expired deliveries are hidden immediately and their IPA, metadata, and icon are deleted by hourly cleanup. Starting another build for the same project clears its previous delivery before the new run, so a failed build or an unsigned build can leave that project absent from the list. Tests and `gala exec` keep the current delivery available. Build caches and apps already installed on devices remain. Delivering the project again adds its current build back to Gala.
 
@@ -265,15 +261,15 @@ Gala Engine excludes Git metadata, `.gala`, Nix/Node/Expo/Xcode build directorie
 ## Existing projects
 
 - **Native SwiftUI/UIKit:** Put `xcodebuild` in `ios-build.sh`, set a stable `-derivedDataPath` inside `GALA_BUILD_DIR`, target `generic/platform=iOS`, and package the unsigned device `.app` as `Payload/App.app` in the IPA. `gala` signs the returned IPA on Linux.
-- **Blender port:** Reuse the device CMake/Ninja and `package_sideload_ipa.py` commands from its current PR preview workflow. Keep the dependency prefix and revision-matched host tools on the Mac's bulk volume. Give Gala Engine's mirror a new CMake build directory because CMake caches the source path.
-- **React Native:** Run its iOS release build through the generated Xcode workspace. The recipe handles JavaScript bundling, CocoaPods, the device `.app`, and IPA packaging. Keep DerivedData in `GALA_BUILD_DIR` and dependency caches on the Mac's bulk volume.
+- **Blender port:** Reuse the device CMake/Ninja and `package_sideload_ipa.py` commands from its current PR preview workflow. Keep the dependency prefix and revision-matched host tools under Gala's root on the Mac. Give Gala Engine's mirror a new CMake build directory because CMake caches the source path.
+- **React Native:** Run its iOS release build through the generated Xcode workspace. The recipe handles JavaScript bundling, CocoaPods, the device `.app`, and IPA packaging. Keep DerivedData in `GALA_BUILD_DIR` and dependency caches under Gala's root on the Mac.
 - **Expo:** Prebuild the iOS project on the Mac, then run its Xcode build in `ios-build.sh`. `eas build --local` is an alternative for EAS parity, but Expo's local mode does not support caching.
 
 The Mac queues jobs across all Gala Engine projects and runs one at a time, which fits its 8 GB of RAM. Source sync happens before a job joins the queue.
 
 ## SourceKit language service
 
-This Mac has `sourcekit-lsp` in Xcode, but Gala Engine does not yet proxy it to Linux editors. A useful proxy needs to keep the project mirror current, start SourceKit from the Mac worker so it can read the USB volume, and translate `file://` document paths in both directions between the Linux checkout and Mac mirror. Running `ssh macbook xcrun sourcekit-lsp` alone would hit the USB volume access failure observed here. Build output and diagnostics are available today through `gala build` and its log.
+This Mac has `sourcekit-lsp` in Xcode, but Gala Engine does not yet proxy it to Linux editors. A useful proxy needs to keep the project mirror current, start SourceKit on the Mac against that mirror, and translate `file://` document paths in both directions between the Linux checkout and Mac mirror. Build output and diagnostics are available today through `gala build` and its log.
 
 ## Agent use
 

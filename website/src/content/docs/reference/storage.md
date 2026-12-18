@@ -3,7 +3,7 @@ title: Storage and ports
 description: Where Gala stores mirrors, caches, current builds, and its three local services.
 ---
 
-The default Mac root is `/Volumes/BlenderBuild/gala-engine`. Set `GALA_REMOTE_ROOT` or `--root` to another external-volume location when the worker uses a different root. Clients refuse a root that does not match the running worker.
+The default Mac root is `/Users/Shared/gala-engine`. Set `GALA_REMOTE_ROOT` or `--root` to another location when the worker uses a different root. Clients refuse a root that does not match the running worker.
 
 | Path under the Mac root | Purpose |
 | --- | --- |

@@ -13,21 +13,14 @@ You need a Mac with Xcode, an Apple development or ad hoc provisioning profile t
 
 <Steps>
 
-1. **Install the Mac worker.** From a local session on the Mac, not over SSH, copy the service onto your build volume and start it:
+1. **Install the Mac worker.** On the Mac, clone the repository and run the installer:
 
     ```sh
-    git clone https://github.com/Shlok-Bhakta/Gala-Engine.git /Volumes/BlenderBuild/gala-engine-tool
-    mkdir -p /Volumes/BlenderBuild/gala-engine
-    cd /Volumes/BlenderBuild/gala-engine-tool
-    cp bin/gala /Volumes/BlenderBuild/gala-engine/service.py
-    cp mac/{dashboard.html,install.html,sw.js,manifest.webmanifest,icon.svg,icon-57.png,icon-512.png,webpush.js,package.json,package-lock.json} /Volumes/BlenderBuild/gala-engine/
-    (cd /Volumes/BlenderBuild/gala-engine && npm ci --ignore-scripts --no-audit --no-fund)
-    cp mac/com.gala.engine.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.gala.engine.plist
-    tailscale serve --bg --https=443 --set-path=/gala http://127.0.0.1:18732
+    git clone https://github.com/Shlok-Bhakta/Gala-Engine.git ~/Gala-Engine
+    ~/Gala-Engine/mac/install.sh
     ```
 
-    Using another volume? Change the paths here and set `GALA_REMOTE_ROOT` on clients. The [Mac worker guide](/setup/mac-worker/) explains each file.
+    It keeps Gala’s state under `/Users/Shared/gala-engine`, starts the worker at login, and serves the installer to your tailnet. Using another root? Pass `--root` and set `GALA_REMOTE_ROOT` on clients. The [Mac worker guide](/setup/mac-worker/) explains each file.
 
 2. **Check signing.** Install your provisioning profile on the Mac and make sure its certificate and private key are in the login keychain. The profile must list your devices. See [Signing and profiles](/setup/signing/).
 

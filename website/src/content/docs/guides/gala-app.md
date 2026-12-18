@@ -17,4 +17,4 @@ The ring tracks the IPA response sent by the Mac to iOS. It does not prove that 
 
 ## Build alerts
 
-Native push alerts are not part of this release. Add the web dashboard to each device's Home Screen, then enable alerts there. Its Web Push subscription stays on the Mac's external volume. When a new delivery succeeds, tapping the alert opens that build's install page. See [iPhone and iPad setup](/setup/devices/).
+Native push alerts are not part of this release. Add the web dashboard to each device's Home Screen, then enable alerts there. Its Web Push subscription stays on the Mac. When a new delivery succeeds, tapping the alert opens that build's install page. See [iPhone and iPad setup](/setup/devices/).

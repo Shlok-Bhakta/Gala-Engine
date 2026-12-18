@@ -245,7 +245,7 @@ class UpdateTests(unittest.TestCase):
     """`gala update` runs only on request and stops at steps that need the owner's password."""
 
     def setUp(self):
-        self.options = SimpleNamespace(host="local", root="/Volumes/BlenderBuild/gala-engine")
+        self.options = SimpleNamespace(host="local", root="/Users/Shared/gala-engine")
         self.calls = []
         self.free_kb = 100 * 1024 * 1024
 

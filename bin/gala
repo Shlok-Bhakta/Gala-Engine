@@ -29,7 +29,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-DEFAULT_ROOT = "/Volumes/BlenderBuild/gala-engine"
+DEFAULT_ROOT = "/Users/Shared/gala-engine"
 RSYNC_PORT = 18730
 API_PORT = 18731
 OTA_PORT = 18732
@@ -720,7 +720,7 @@ def job_env(root, project, run_dir, scratch):
         "GALA_BUILD_DIR": str(project / "build"),
         "GALA_JOBS": "2",
         "GALA_PLATFORM": "ios",
-        # Keep compiler scratch and module caches off the Mac's small internal disk.
+        # Keep compiler scratch and module caches under Gala's root, where cleanup can find them.
         "TMPDIR": f"{scratch}/",
         "CLANG_MODULE_CACHE_PATH": str(root / "cache" / "clang-module-cache"),
         "PATH": RECIPE_PATH,
