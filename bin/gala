@@ -1830,7 +1830,7 @@ def mac_service(root):
             query = urllib.parse.parse_qs(parsed.query)
             try:
                 if method == "GET" and pieces == ["health"]:
-                    if daemon.poll() is not None:
+                    if not rsync_running():
                         fail("rsync service stopped")
                     with tempfile.NamedTemporaryFile(dir=root) as probe:
                         probe.write(b"ok")
@@ -1889,10 +1889,23 @@ def mac_service(root):
     server = ThreadingHTTPServer(("127.0.0.1", API_PORT), Handler)
     config = root / "rsyncd.conf"
     config.write_text(f"[gala]\npath = {root}\nread only = no\nuse chroot = no\nlist = no\nhosts allow = 127.0.0.1\n")
-    daemon = subprocess.Popen(["/usr/bin/rsync", "--daemon", "--no-detach",
-                               "--address=127.0.0.1", f"--port={RSYNC_PORT}",
-                               f"--config={config}"], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.STDOUT)
+    rsync = {"process": None}
+    rsync_lock = threading.Lock()
+
+    def rsync_running():
+        # Restart the daemon if it exited. It also exits at startup when a previous
+        # worker's daemon still holds the port, so this recovers once that one is gone.
+        with rsync_lock:
+            if rsync["process"] and rsync["process"].poll() is None:
+                return True
+            rsync["process"] = subprocess.Popen(
+                ["/usr/bin/rsync", "--daemon", "--no-detach", "--address=127.0.0.1",
+                 f"--port={RSYNC_PORT}", f"--config={config}"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+            time.sleep(0.5)
+            return rsync["process"].poll() is None
+
+    rsync_running()
     for scratch in ("signing", "tmp"):
         shutil.rmtree(root / scratch, ignore_errors=True)
     reset_cache_for_toolchain(root)
@@ -1908,7 +1921,8 @@ def mac_service(root):
             running = queue.jobs.get(queue.current) if queue.current else None
             if running and running["process"]:
                 stop_process_group(running["process"])
-        daemon.terminate()
+        if rsync["process"]:
+            rsync["process"].terminate()
 
 
 def add_remote_options(cmd):

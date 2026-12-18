@@ -61,7 +61,7 @@ Gala rebuilds mirrors, caches, IPAs and logs. These files cannot be rebuilt:
 
 - `apns/` (the APNs certificate and private key) and `apns-subscriptions.json`
 - `vapid.json` and `subscriptions.json` (Web Push keys and subscribed devices)
-- `provisioning/` and `signing/`
+- `provisioning/`
 - `build-numbers.json` (build numbers must keep increasing for updates to install)
 
 Save them with `~/Gala-Engine/mac/export-secrets.sh ~/gala-secrets.tar.gz` and keep the archive off the Mac. The code is on GitHub, so a fresh clone plus `install.sh --secrets` brings the worker back.

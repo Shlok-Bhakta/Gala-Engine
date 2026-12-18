@@ -11,7 +11,7 @@ set -euo pipefail
 root=${GALA_REMOTE_ROOT:-/Users/Shared/gala-engine}
 out=${1:-$PWD/gala-secrets-$(date +%Y%m%d).tar.gz}
 # Keep in sync with secret_paths in mac/install.sh.
-secret_paths=(apns apns-subscriptions.json vapid.json subscriptions.json provisioning signing build-numbers.json)
+secret_paths=(apns apns-subscriptions.json vapid.json subscriptions.json provisioning build-numbers.json)
 
 present=()
 for p in $secret_paths; do [[ -e $root/$p ]] && present+=$p; done

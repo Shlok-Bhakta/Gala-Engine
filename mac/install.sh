@@ -6,8 +6,8 @@
 # --root     Storage root (default: $GALA_REMOTE_ROOT or /Users/Shared/gala-engine).
 #            Clients must use the same root.
 # --secrets  A directory or .tar.gz/.tgz/.tar.zst made by mac/export-secrets.sh (or an
-#            older full data archive). Restores APNs, Web Push, provisioning and signing
-#            files. Existing files in the root are never overwritten.
+#            older full data archive). Restores APNs, Web Push, provisioning and build
+#            number files. Existing files in the root are never overwritten.
 #
 # To update the worker later: git pull, then rerun this script.
 set -euo pipefail
@@ -31,7 +31,7 @@ plist=$HOME/Library/LaunchAgents/$label.plist
 assets=(dashboard.html install.html sw.js manifest.webmanifest icon.svg icon-57.png icon-512.png
         webpush.js apns.js package.json package-lock.json)
 # Everything that cannot be rebuilt. Keep in sync with mac/export-secrets.sh.
-secret_paths=(apns apns-subscriptions.json vapid.json subscriptions.json provisioning signing build-numbers.json)
+secret_paths=(apns apns-subscriptions.json vapid.json subscriptions.json provisioning build-numbers.json)
 
 [[ $(uname) == Darwin ]] || { print -u2 "Run this on the Mac worker."; exit 1; }
 [[ $root == /* && $root != *[[:space:]]* ]] || { print -u2 "--root must be an absolute path without spaces."; exit 1; }
@@ -61,7 +61,11 @@ if [[ -n $secrets ]]; then
     src=$tmp
   fi
   # Accept the secrets at the top level or one folder down (e.g. gala-engine/).
-  [[ -e $src/vapid.json || -d $src/apns ]] || src=$(dirname "$(find $src -maxdepth 2 -name vapid.json -o -maxdepth 2 -name apns -type d | head -1)")
+  if [[ ! -e $src/vapid.json && ! -d $src/apns ]]; then
+    found=$(find $src -mindepth 2 -maxdepth 2 \( -name vapid.json -o -name apns \) | head -1)
+    [[ -n $found ]] || { print -u2 "No Gala secrets found in $secrets"; exit 1; }
+    src=${found:h}
+  fi
   restored=0
   for p in $secret_paths; do
     [[ -e $src/$p ]] || continue
@@ -73,7 +77,7 @@ if [[ -n $secrets ]]; then
       print "  restored $p"
     fi
   done
-  chmod -R go-rwx $root/apns $root/provisioning $root/signing 2>/dev/null || true
+  chmod -R go-rwx $root/apns $root/provisioning 2>/dev/null || true
   [[ -n $tmp ]] && rm -rf $tmp
   print "Secrets restored: $restored"
 fi
@@ -114,9 +118,14 @@ PLIST
 
 uid=$(id -u)
 launchctl bootout gui/$uid/$label 2>/dev/null || true
-# A worker started by hand (not by launchd) would hold the ports.
+# A worker started by hand (not by launchd), or an rsync daemon left by an old
+# worker, would hold the ports.
 pkill -f "service.py mac-service" 2>/dev/null || true
-sleep 1
+pkill -f "rsync --daemon.*--port=18730" 2>/dev/null || true
+for i in {1..20}; do
+  lsof -nP -iTCP:18730-18732 -sTCP:LISTEN >/dev/null 2>&1 || break
+  sleep 0.5
+done
 launchctl bootstrap gui/$uid $plist
 
 tailscale=$(command -v tailscale || print /Applications/Tailscale.app/Contents/MacOS/Tailscale)
